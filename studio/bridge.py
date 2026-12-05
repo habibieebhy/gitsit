@@ -41,9 +41,16 @@ def snapshot(core):
                 elif a.key=='init' and exists: why='Already initialised'
                 elif a.key=='conflict' and not states: why='No interrupted operation'
                 elif a.key=='bisect' and states and 'BISECT_START' not in states: why='Finish other operation first'
-                result['actions'].append({'key':a.key,'label':a.label,'group':a.group,'words':a.words,'blocked':why})
-    except (SystemExit,OSError,ValueError,KeyError,TypeError,AttributeError):
-        result['blocked']='Repository inspection blocked. Use classic mode for diagnostic details.'; result['actions']=[]
+                if not exists and a.needs_repo:
+                    continue
+                label='Publish or initialise this project' if not exists and a.key=='save' else a.label
+                result['actions'].append({'key':a.key,'label':label,'group':a.group,'words':a.words,'blocked':why})
+    except SystemExit as exc:
+        result['blocked']=safe(str(exc))
+        result['actions']=[]
+    except (OSError,ValueError,KeyError,TypeError,AttributeError) as exc:
+        result['blocked']='Inspection failed ('+type(exc).__name__+'). Run classic --status for details.'
+        result['actions']=[]
     return result
 
 def main():

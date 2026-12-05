@@ -135,16 +135,31 @@ def boundary():
     if HOME not in root.parents:
         stop('Home and paths outside your home are forbidden.')
     rel = root.relative_to(HOME)
-    if rel.parts[0] in {'Downloads','Desktop','Library','Pictures','Movies','Music','Public','Applications'} or any(x.startswith('.') for x in rel.parts) or root in {HOME/'Documents', HOME/'Projects'}:
+    if rel.parts[0] in {'Library','Pictures','Movies','Music','Public','Applications'} or any(x.startswith('.') for x in rel.parts) or root in {HOME/'Documents', HOME/'Projects', HOME/'Desktop', HOME/'Downloads'}:
         stop('Protected or broad personal directory. Use a dedicated project folder.')
     marker = root/'.git'
     if (root/'HEAD').is_file() and (root/'objects').is_dir() and (root/'refs').is_dir(): stop('Bare Git repository directory blocked.')
     if marker.is_symlink() or (marker.exists() and not marker.is_dir()):
         stop('Linked worktrees or symbolic Git directories are not supported.')
     # Never silently attach to a parent repository, even for new-project publishing.
+    # GITSIT_HOME_ISOLATION_V1: never mutate or inherit the home repository.
     for parent in root.parents:
-        if (parent/'.git').exists() or (parent/'.git').is_symlink():
-            stop('Parent Git repository detected. No nested or inherited repositories allowed.')
+        ancestor_git = parent / '.git'
+        if not (ancestor_git.exists() or ancestor_git.is_symlink()):
+            continue
+        if parent != HOME or ancestor_git.is_symlink() or not ancestor_git.is_dir():
+            stop('Nested project under another repository: open its root or move this project to an independent folder.')
+        # A dedicated project can have its own Git history inside HOME, but
+        # never silently split files already tracked by the home repository.
+        relative = root.relative_to(HOME).as_posix()
+        tracked = git('-C', str(HOME), '--git-dir='+str(ancestor_git), '--work-tree='+str(HOME),
+                      '--literal-pathspecs', 'ls-files', '--cached', '-z', '--', relative, check=False)
+        if tracked.returncode != 0:
+            stop('Home repository could not be checked safely. No changes made.')
+        if tracked.stdout:
+            stop('Home repository already tracks this project. Review the parent history before separating it.')
+        # Existing publish/init/connect confirmations still authorize git init.
+        # Until then, return exists=False; never use the inherited Git index.
     if marker.is_dir():
         if Path(out('rev-parse','--show-toplevel')).resolve() != root or out('rev-parse','--is-bare-repository') != 'false':
             stop('Repository boundary mismatch.')
@@ -290,27 +305,67 @@ def sensitive(items):
             stop('Potentially sensitive or generated filename: '+repr(p)+'. Review manually.')
 
 
+# GITSIT_FILE_SELECTION_V2
+def new_file_issue(p, root):
+    # Preserve the engine's existing sensitive-file policy for every candidate.
+    try:
+        sensitive([p])
+    except SystemExit as exc:
+        return str(exc)
+    f = root / p
+    try:
+        if Path(p).is_absolute() or '..' in Path(p).parts or root not in f.parents:
+            return 'Path outside project'
+        if f.is_symlink() or f.resolve() != f:
+            return 'Symbolic link or redirected path'
+        if f.is_dir():
+            return 'Directory or embedded Git repository; not a regular file'
+        if not f.is_file():
+            return 'Missing or non-regular file'
+        if f.stat().st_size > 20*1024*1024:
+            return 'File exceeds 20 MiB limit'
+    except (OSError, RuntimeError):
+        return 'Cannot safely inspect file'
+    return None
+
+
 def choose_files(items):
     if not items: return []
-    if len(items)>500: stop('Over 500 untracked files. Set up .gitignore and stage selected files manually.')
-    for i,p in enumerate(items,1): print(f'{i:3} {p!r}')
-    ans=input('Select NEW files by number (e.g. 1 3), ALL to select this displayed list, or Enter for none: ').strip()
-    if not ans: return []
-    if ans=='ALL': selected=items
-    else:
-        try:
-            nums=[int(x) for x in ans.split()]
-            if not all(1<=x<=len(items) for x in nums): raise ValueError()
-            selected=list(dict.fromkeys(items[x-1] for x in nums))
-        except ValueError: stop('Invalid file selection.')
-    sensitive(selected)
-    root=Path.cwd().resolve()
-    for p in selected:
-        f=root/p
-        if not f.is_file() or f.is_symlink() or f.resolve()!=f or root not in f.parents:
-            stop('Only regular, non-symlink files can be newly staged.')
-        if f.stat().st_size>20*1024*1024: stop('New file larger than 20 MiB; review manually.')
-    return selected
+    root = Path.cwd().resolve()
+    eligible, excluded = [], []
+    for p in items:
+        why = new_file_issue(p, root)
+        if why: excluded.append((p, why))
+        else: eligible.append(p)
+    if excluded:
+        print('\nExcluded from new-file selection (left untouched):')
+        for p, why in excluded:
+            print(f'  {p!r}: {why!r}')
+    print(f'\n{len(eligible)} eligible new files; {len(excluded)} excluded.')
+    if not eligible:
+        print('No eligible new files. Review exclusions above.')
+        return []
+    if len(eligible)>500:
+        stop('Over 500 eligible untracked files. Set up .gitignore before continuing.')
+    for i,p in enumerate(eligible,1): print(f'{i:3} {p!r}')
+    while True:
+        ans=input('Select eligible NEW files by number, ALL for all eligible files, or Enter for none: ').strip()
+        if not ans or ans.casefold()=='cancel': return []
+        if ans.upper()=='ALL': selected=eligible[:]
+        else:
+            try:
+                nums=[int(x) for x in ans.split()]
+                if not all(1<=x<=len(eligible) for x in nums): raise ValueError()
+                selected=list(dict.fromkeys(eligible[x-1] for x in nums))
+            except ValueError:
+                print('Invalid file selection. Enter valid numbers, ALL, or CANCEL.')
+                continue
+        for p in selected:
+            why=new_file_issue(p,root)
+            if why: stop('File changed during selection: '+repr(p)+' — '+why+'; retry to refresh the list.')
+        print(f'Selected {len(selected)} eligible new files. {len(excluded)} excluded files will not be staged by this selection.')
+        return selected
+
 
 
 def review_index():
@@ -333,6 +388,9 @@ def stage_commit():
     selected=choose_files(paths('ls-files','--others','--exclude-standard','-z'))
     if selected or (h and out('status','--porcelain','--untracked-files=no')):
         confirm('STAGE','Stage tracked modifications and the selected new files?')
+        for p in selected:
+            why = new_file_issue(p, Path.cwd().resolve())
+            if why: stop('File changed before staging: '+repr(p)+' — '+why+'; retry.')
         if h: git('add','-u','--','.')
         if selected: git('--literal-pathspecs','add','--',*selected)
     if git('diff','--cached','--quiet',check=False).returncode==0:
